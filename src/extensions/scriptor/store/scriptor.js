@@ -15,6 +15,9 @@ const env = {
   importableLoaded: false,
   loadingLock: null,
   releaseLoadingLock: null,
+  legacyLatestDropped: false,
+  // Promise of the PyPI release list, fetched once per session.
+  scriptorVersions: null,
 }
 
 // Pyodide uses roughly 150-300 MB per instance. Three parallel workers balance
@@ -75,11 +78,14 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
       worker: null,
       envState: "cold", // cold | loading | ready | failed
       // Version the environment was actually installed with. Not derivable
-      // from cacheVersion(): StatusBar.vue's changeVersion() sets
+      // from state.scriptorVersion: StatusBar.vue's changeVersion() sets
       // state.scriptorVersion before calling destroyInstance(), so the parked
       // worker would otherwise be tagged with the new version and silently
       // run the wrong one next time.
       envVersion: null,
+      // Version load() is currently installing; the "envlock" message
+      // stores the lockfile under it.
+      loadVersion: null,
       runState: "idle", // idle | running | done | error
       // Set by the running script itself (postMessage type "prevent-close").
       // Closing the window is free by default and aborts the script right
@@ -140,11 +146,12 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
 
     // An environment with the wrong Scriptor version is unusable — otherwise
     // the window would silently run a different version than displayed.
-    if (parked.version !== cacheVersion()) {
+    const expected = await resolveVersion()
+    if (parked.version !== expected) {
       if (import.meta.env.DEV) {
         console.log(`[scriptor] ${instanceId}: dropped parked worker — version mismatch`, {
           parked: parked.version,
-          expected: cacheVersion(),
+          expected: expected,
         })
       }
       parked.handle?.terminate()
@@ -345,14 +352,14 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
 
   // Package list for the cold start. Dev mode uses a direct wheel URL,
   // otherwise the PyPI name with an optional version.
-  function buildPackageList() {
+  function buildPackageList(version) {
     const packages = [...state.packages]
     if (import.meta.env.DEV && import.meta.env.VITE_SCRIPTOR_URL) {
       packages.unshift(import.meta.env.VITE_SCRIPTOR_URL)
-    } else if (state.scriptorVersion === "latest") {
+    } else if (version === "latest") {
       packages.unshift("viur-scriptor-api")
     } else {
-      packages.unshift(`viur-scriptor-api${state.scriptorVersion}`)
+      packages.unshift(`viur-scriptor-api${version}`)
     }
     return packages
   }
@@ -378,7 +385,7 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
 
   // Sends the installer job to the instance's worker and waits for it to
   // finish. envCache === null forces the cold-start path.
-  function postEnvInstall(instanceId, envCache) {
+  function postEnvInstall(instanceId, version, envCache) {
     const instance = state.instances[instanceId]
     if (!instance?.worker) {
       return Promise.resolve({ results: null, error: "no_worker" })
@@ -389,7 +396,7 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
         id: "_pyinstaller",
         python: "",
         pyoPackages: [...state.pyoPackages],
-        packages: buildPackageList(),
+        packages: buildPackageList(version),
         initCode: `with open("config.py", "w") as f:\n\tf.write("BASE_URL='${state.apiUrl}'")` + state.initCode,
         transformCode: "",
         importable: env.importable,
@@ -416,8 +423,9 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
     if (!instance) {
       return false
     }
-    const version = cacheVersion()
     const startedAt = performance.now()
+    const version = await resolveVersion()
+    instance.loadVersion = version
     await getImportable()
 
     let cached = await readEnvCache(version)
@@ -450,7 +458,7 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
       )
     }
 
-    let result = await postEnvInstall(instanceId, cached)
+    let result = await postEnvInstall(instanceId, version, cached)
 
     if (result?.error && cached) {
       // Stale or corrupt lockfile: drop the entry and fall back to a cold
@@ -458,7 +466,7 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
       // block Scriptor.
       console.warn("Scriptor: warm start failed, falling back to cold start", result.error)
       await dropEnvCache(version)
-      result = await postEnvInstall(instanceId, null)
+      result = await postEnvInstall(instanceId, version, null)
     }
 
     // On success the envlock case already released any waiters once the
@@ -671,10 +679,27 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
       .replace(/\n/g, "<br />")
   }
 
-  // Cache key must include the version, otherwise switching versions keeps
-  // serving the old environment.
-  function cacheVersion() {
-    return state.scriptorVersion || "latest"
+  // Version spec used both as env cache key and as pip pin ("==1.16.1").
+  // "latest" is resolved to the newest PyPI release first: a cache entry
+  // stored under the bare key "latest" would keep serving whatever version
+  // was newest at the first cold start, regardless of later releases.
+  // Falls back to "latest" only when PyPI can't be reached.
+  async function resolveVersion() {
+    const selected = state.scriptorVersion || "latest"
+    if (selected !== "latest") {
+      return selected
+    }
+    const versions = await fetchScriptorVersions()
+    if (!versions.length) {
+      return "latest"
+    }
+    if (!env.legacyLatestDropped) {
+      // Entries from before this change were stored under "latest" and are
+      // stale by design; with PyPI reachable they are never read again.
+      env.legacyLatestDropped = true
+      await dropEnvCache("latest")
+    }
+    return `==${versions[0]}`
   }
 
   async function handleMessage(instanceId, messageId, data) {
@@ -692,7 +717,7 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
         instance.envState = data["msg"]["stage"] === 5 ? "ready" : "loading"
         break
       case "envlock": {
-        const version = cacheVersion()
+        const version = instance.loadVersion
         const written = await writeEnvCache(version, data["lock"], data["installed"])
         if (import.meta.env.DEV) {
           console.log(`[scriptor] ${instanceId}: envlock received — written to cache: ${written}`, {
@@ -834,14 +859,26 @@ export const useScriptorStore = defineStore("scriptorStore", () => {
         const data = await response.json()
         const versions = Object.keys(data.releases)
         versions.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        return versions.filter((x) => x.startsWith("1."))
+        // Final releases only: versions[0] is installed for "latest", and
+        // pip's own "latest" skips pre-releases like 1.17.0rc1 too.
+        return versions.filter((x) => /^1(\.\d+)+$/.test(x))
       } catch (error) {
         console.error("Error fetching data:", error)
         return []
       }
     }
 
-    return get()
+    // Fetched once per session so StatusBar's label and resolveVersion()
+    // agree on what "latest" means. A failed fetch is retried next time.
+    if (!env.scriptorVersions) {
+      env.scriptorVersions = get().then((versions) => {
+        if (!versions.length) {
+          env.scriptorVersions = null
+        }
+        return versions
+      })
+    }
+    return env.scriptorVersions
   }
 
   return {
